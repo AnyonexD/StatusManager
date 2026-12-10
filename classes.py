@@ -1,18 +1,22 @@
 import flet as ft
 import logging
+from logging.handlers import RotatingFileHandler
 import os
+import tempfile
+import time
 
 
 class Status_Selection:
     @staticmethod
     def dropdown():
         return ft.Dropdown(   # <-- agora ele devolve o componente
-            label="Status",
-            border_color=ft.Colors.WHITE,
-            label_style=ft.TextStyle(color=ft.Colors.WHITE, size=12),
-            bgcolor="#1b1b1b",
-            width=220,
-            text_style=ft.TextStyle(color=ft.Colors.WHITE, size=12),
+            label="Função",
+            border_color="#3B4350",
+            focused_border_color="#F4B400",
+            label_style=ft.TextStyle(color="#AAB3C2", size=12),
+            bgcolor="#171C24",
+            width=225,
+            text_style=ft.TextStyle(color="#F4F6F9", size=13),
             options=[
                 ft.dropdown.Option(
                     text="Disponível",
@@ -93,47 +97,57 @@ class Login_and_pass():
     @staticmethod
     def login():
         return ft.TextField(
-        label='Login',
-        border_color=ft.Colors.WHITE,
-        label_style=ft.TextStyle(color=ft.Colors.WHITE, size=12),
-        color=ft.Colors.WHITE,
+        label="Login",
+        border_color=ft.Colors.TRANSPARENT,
+        focused_border_color=ft.Colors.TRANSPARENT,
+        label_style=ft.TextStyle(color="#8E9BAC", size=11),
+        color="#F4F6F9",
+        bgcolor=ft.Colors.TRANSPARENT,
         prefix_icon=ft.Icons.PERSON,
-        width=280
+        width=320,
+        height=58,
+        border_radius=9,
+        text_size=14,
     )
 
     def password():
         return ft.TextField(
-            label='Senha',
-            border_color=ft.Colors.WHITE,
-            label_style=ft.TextStyle(color=ft.Colors.WHITE, size=12),
-            color=ft.Colors.WHITE,
+            label="Senha",
+            border_color=ft.Colors.TRANSPARENT,
+            focused_border_color=ft.Colors.TRANSPARENT,
+            label_style=ft.TextStyle(color="#8E9BAC", size=11),
+            color="#F4F6F9",
+            bgcolor=ft.Colors.TRANSPARENT,
             password=True,
             can_reveal_password=True,
             prefix_icon=ft.Icons.LOCK,
-            width=280
+            width=320,
+            height=58,
+            border_radius=9,
+            text_size=14,
         )
 
 class Logger_Manager:
     def __init__(self, log_file="SM.log"):
-        # Cria logger
-        self.logger = logging.getLogger("MeuLogger")
+        # Cada processo grava em um arquivo próprio para permitir janelas paralelas.
+        self.logger = logging.getLogger(f"StatusManager-{os.getpid()}")
         self.logger.setLevel(logging.INFO)
 
-        # Evita adicionar handlers duplicados
         if not self.logger.hasHandlers():
-            # Determina o caminho seguro para o arquivo de log
             arquivo_log_seguro = self._obter_caminho_seguro_log(log_file)
-
-            # Formato do log
             formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 
             try:
-                # Log em arquivo
-                file_handler = logging.FileHandler(arquivo_log_seguro, encoding='utf-8')
+                file_handler = RotatingFileHandler(
+                    arquivo_log_seguro,
+                    maxBytes=1024 * 1024,
+                    backupCount=3,
+                    encoding="utf-8",
+                    delay=True,
+                )
                 file_handler.setFormatter(formatter)
                 self.logger.addHandler(file_handler)
             except (PermissionError, OSError) as e:
-                # Se falhar o log em arquivo, continua apenas com console
                 console_handler = logging.StreamHandler()
                 console_handler.setFormatter(formatter)
                 self.logger.addHandler(console_handler)
@@ -141,51 +155,30 @@ class Logger_Manager:
                 self.logger.info("Continuando apenas com log no console")
                 return
 
-            # Log no console
             console_handler = logging.StreamHandler()
             console_handler.setFormatter(formatter)
             self.logger.addHandler(console_handler)
-
             self.logger.info(f"Logger inicializado. Arquivo de log: {arquivo_log_seguro}")
 
     def _obter_caminho_seguro_log(self, nome_arquivo_log):
-        """Encontra um diretório seguro para criar o arquivo de log"""
-        userdir = os.path.expanduser("~")
+        """Guarda logs locais com rotação e remove arquivos antigos (>30 dias)."""
+        log_root = os.getenv("LOCALAPPDATA") or tempfile.gettempdir()
+        log_dir = os.path.join(log_root, "StatusManager", "Logs")
+        os.makedirs(log_dir, exist_ok=True)
 
-        # Tenta diferentes localizações em ordem de preferência
-        caminhos_possiveis = [
-            # Diretório do usuário
-            userdir,
-            # Desktop
-            os.path.join(userdir, "Desktop"),
-            os.path.join(userdir, "Área de Trabalho"),
-            # Localizações do OneDrive
-            os.path.join(userdir, "OneDrive - Desktop SA", "Área de Trabalho", "Robos"),
-            os.path.join(userdir, "OneDrive - Desktop Sigmanet", "Área de Trabalho", "Robos"),
-            os.path.join(userdir, "OneDrive", "Área de Trabalho", "Robos"),
-            # Diretório temporário como último recurso
-            os.environ.get('TEMP', userdir)
-        ]
-
-        for caminho in caminhos_possiveis:
+        cutoff = time.time() - (30 * 24 * 60 * 60)
+        for nome in os.listdir(log_dir):
+            if not nome.startswith("robos_log_") or ".log" not in nome:
+                continue
+            caminho_antigo = os.path.join(log_dir, nome)
             try:
-                # Testa se consegue escrever neste diretório
-                if os.path.exists(caminho):
-                    arquivo_teste = os.path.join(caminho, ".teste_escrita")
-                    with open(arquivo_teste, 'w') as f:
-                        f.write("teste")
-                    os.remove(arquivo_teste)
-                    return os.path.join(caminho, nome_arquivo_log)
-                elif caminho != os.environ.get('TEMP', userdir):
-                    # Tenta criar diretório (exceto para temp)
-                    os.makedirs(caminho, exist_ok=True)
-                    return os.path.join(caminho, nome_arquivo_log)
-            except (OSError, PermissionError):
+                if os.path.isfile(caminho_antigo) and os.path.getmtime(caminho_antigo) < cutoff:
+                    os.remove(caminho_antigo)
+            except OSError:
+                # Outro StatusManager pode estar usando esse arquivo agora.
                 continue
 
-        # Último recurso - usa diretório temporário
-        import tempfile
-        return os.path.join(tempfile.gettempdir(), nome_arquivo_log)
+        return os.path.join(log_dir, nome_arquivo_log)
 
     def info(self, message):
         self.logger.info(message)
