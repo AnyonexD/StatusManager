@@ -19,6 +19,14 @@ import re
 from pathlib import Path
 from datetime import datetime
 
+import statusmanager_update as updates
+
+APP_VERSION = "2.2.0-rc.1"
+
+if __name__ == "__main__" and getattr(sys, "frozen", False):
+    if updates.handle_cli(APP_VERSION):
+        sys.exit(0)
+
 import flet as ft
 import pandas as pd
 import numpy as np
@@ -44,7 +52,6 @@ ATIVOS_URL = "https://adm.desktop.com.br/Ativos.jsp"
 MENU_URL = "https://adm.desktop.com.br/menu.jsp"
 MFA_URL = "https://desktop.sso.e-trust.com.br/mfa/login/validate"
 WHATSAPP_URL = "https://wa.me/5519920026971"
-APP_VERSION = "2.1.9"
 GITHUB_LATEST_RELEASE_API = (
     "https://api.github.com/repos/AnyonexD/StatusManager/releases/latest"
 )
@@ -203,17 +210,6 @@ def salvar_tabela_principal(tabela, excel_path, sheet_name, logger=None):
 # ATUALIZAÇÃO AUTOMÁTICA
 # ============================================================
 
-def _version_tuple(version):
-    version = str(version).strip().lower().lstrip("v")
-    parts = []
-    for part in version.split("."):
-        digits = "".join(ch for ch in part if ch.isdigit())
-        parts.append(int(digits or 0))
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts[:3])
-
-
 def _request_json(url, timeout=12):
     req = urllib.request.Request(
         url,
@@ -269,6 +265,8 @@ def excel_value_to_text(value):
 def buscar_release_mais_recente(logger=None):
     release = _request_json(GITHUB_LATEST_RELEASE_API)
     latest_version = str(release.get("tag_name") or "").lstrip("v")
+    if release.get("draft") or release.get("prerelease") or not updates.version_key(latest_version)[3]:
+        raise ValueError("O atualizador aceita apenas releases estáveis.")
     assets = release.get("assets") or []
     exe_asset = next((asset for asset in assets if asset.get("name") == UPDATE_ASSET_NAME), None)
 
@@ -281,162 +279,50 @@ def buscar_release_mais_recente(logger=None):
         "version": latest_version,
         "download_url": exe_asset["browser_download_url"],
         "release_url": release.get("html_url", ""),
-        "notes": release.get("body", ""),
+        "digest": exe_asset.get("digest"),
+        "size": exe_asset.get("size"),
     }
     if logger:
         logger.info(f"Release mais recente encontrada: v{latest_version}")
     return info
 
 
-def executar_modo_atualizador():
-    if len(sys.argv) < 4 or sys.argv[1] != "--apply-update":
-        return False
-
-    target_exe = sys.argv[2]
-    parent_pid = int(sys.argv[3])
-    source_exe = sys.executable
-    app_dir = os.path.dirname(target_exe)
-    update_dir = os.path.join(tempfile.gettempdir(), "StatusManager_update")
-    os.makedirs(update_dir, exist_ok=True)
-    log_path = os.path.join(update_dir, "updater.log")
-
-    def write_log(message):
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with open(log_path, "a", encoding="utf-8") as file:
-            file.write(f"{timestamp} - {message}\n")
-
-    try:
-        write_log(f"Updater interno iniciado. Source={source_exe} Target={target_exe} ParentPid={parent_pid}")
-
-        # Aguarda um instante e deixa as tentativas de troca abaixo lidarem
-        # com o tempo real de liberação do executável antigo no Windows.
-        time.sleep(2)
-
-        backup_exe = f"{target_exe}.old"
-        for attempt in range(1, 61):
-            try:
-                write_log(f"Tentativa {attempt} de substituir o executavel.")
-                if os.path.exists(backup_exe):
-                    os.remove(backup_exe)
-                if os.path.exists(target_exe):
-                    os.replace(target_exe, backup_exe)
-                shutil.copy2(source_exe, target_exe)
-                write_log("Executavel substituido com sucesso.")
-                break
-            except Exception as error:
-                write_log(f"Falha na tentativa {attempt}: {error}")
-                if attempt == 60:
-                    raise
-                time.sleep(1)
-
-        subprocess.Popen([target_exe], cwd=app_dir)
-        write_log("Nova versao iniciada.")
-    except Exception as error:
-        write_log(f"ERRO: {error}")
-        py.alert(
-            "Nao foi possivel aplicar a atualizacao automaticamente.\n\n"
-            f"Detalhes: {error}\n\n"
-            f"Log: {log_path}",
-            title="StatusManager - Atualizacao",
-        )
-
-    return True
-
-
-def iniciar_atualizador(downloaded_exe, logger=None):
-    current_exe = sys.executable
-    app_dir = os.path.dirname(current_exe)
-    update_dir = os.path.dirname(downloaded_exe)
-    log_path = os.path.join(update_dir, "updater.log")
-    parent_pid = os.getpid()
-
-    if logger:
-        logger.info(f"Iniciando atualizador interno. Log: {log_path}")
-
-    subprocess.Popen(
-        [
-            downloaded_exe,
-            "--apply-update",
-            current_exe,
-            str(parent_pid),
-        ],
-        cwd=app_dir,
-    )
-
-
-def verificar_atualizacao_em_background(page, logger, info_text=None, progress_counter=None, progress_bar=None):
-    def set_update_progress(label, counter="", value=None, color=None):
-        try:
-            if info_text:
-                info_text.value = label
-            if progress_counter:
-                progress_counter.value = counter
-            if progress_bar and value is not None:
-                progress_bar.value = value
-            if progress_bar and color:
-                progress_bar.color = color
-            page.update()
-        except Exception as e:
-            logger.error(f"Erro ao atualizar progresso visual: {e}")
-
-    def reset_default_progress():
-        set_update_progress("Progresso:", "0/0", 0, ft.Colors.YELLOW_700)
+def verificar_atualizacao_em_background(logger, close_for_version):
+    target = Path(sys.executable).resolve()
 
     def worker():
+        update_dir = None
+        handed_off = False
         try:
             release = buscar_release_mais_recente(logger)
-            if _version_tuple(release["version"]) <= _version_tuple(APP_VERSION):
-                logger.info(f"StatusManager já está atualizado: v{APP_VERSION}")
+            if not updates.is_new_update(target, APP_VERSION, release["version"]):
                 return
 
-            if not getattr(sys, "frozen", False):
-                logger.info(
-                    f"Nova versão disponível: v{release['version']}. "
-                    "Atualização automática só roda no executável."
-                )
-                return
-
-            resposta = py.confirm(
-                text=(
-                    f"Nova versão disponível: v{release['version']}\n"
-                    f"Versão atual: v{APP_VERSION}\n\n"
-                    "Deseja baixar e atualizar agora?"
-                ),
+            answer = py.confirm(
+                text=f"Nova versão: v{release['version']}\nVersão atual: v{APP_VERSION}\n\nBaixar e atualizar agora?",
                 title="Atualização disponível",
                 buttons=["Atualizar", "Depois"],
             )
-            if resposta != "Atualizar":
-                logger.info("Atualização recusada pelo usuário")
-                reset_default_progress()
+            if answer != "Atualizar":
                 return
 
-            update_dir = os.path.join(tempfile.gettempdir(), "StatusManager_update")
-            os.makedirs(update_dir, exist_ok=True)
-            downloaded_exe = os.path.join(update_dir, UPDATE_ASSET_NAME)
-            logger.info(f"Baixando atualização para: {downloaded_exe}")
-            set_update_progress("Baixando atualização:", "0%", 0, ft.Colors.BLUE)
-
-            def on_download_progress(downloaded, total):
-                percent = int((downloaded / total) * 100) if total else 0
-                set_update_progress("Baixando atualização:", f"{percent}%", downloaded / total, ft.Colors.BLUE)
-
-            _download_file(release["download_url"], downloaded_exe, progress_callback=on_download_progress)
-            set_update_progress("Atualização baixada:", "100%", 1, ft.Colors.GREEN)
-
-            py.alert(
-                "Atualização baixada com sucesso.\n\n"
-                "O StatusManager será fechado, atualizado e aberto novamente.",
-                title="Atualização pronta",
-            )
-            iniciar_atualizador(downloaded_exe, logger)
-            page.window.close()
-            time.sleep(0.5)
-            os._exit(0)
-        except Exception as e:
-            logger.error(f"Erro ao verificar atualização: {e}")
-            reset_default_progress()
+            update_dir = Path(tempfile.mkdtemp(prefix="StatusManager-update-"))
+            downloaded = update_dir / UPDATE_ASSET_NAME
+            _download_file(release["download_url"], downloaded)
+            if release["size"] and downloaded.stat().st_size != release["size"]:
+                raise ValueError("O download veio incompleto.")
+            digest = release["digest"]
+            if digest and digest != f"sha256:{updates.sha256(downloaded)}":
+                raise ValueError("O executável baixado não confere com o GitHub.")
+            handed_off = close_for_version(downloaded)
+        except Exception as error:
+            logger.error(f"Erro ao verificar ou baixar atualização: {error}")
+        finally:
+            if update_dir and not handed_off:
+                shutil.rmtree(update_dir, ignore_errors=True)
 
     threading.Thread(target=worker, daemon=True).start()
+
 
 # ============================================================
 # CREDENCIAIS
@@ -990,6 +876,42 @@ def main(page: ft.Page):
 
     logger = Logger_Manager("robos_log.log")
 
+    version_operation_lock = threading.Lock()
+    installed_exe = Path(sys.executable).resolve()
+    packaged = getattr(sys, "frozen", False)
+
+    def close_for_version(source, *, rollback=False):
+        if not version_operation_lock.acquire(blocking=False):
+            py.alert("Aguarde a operação atual terminar e tente novamente.", title="StatusManager")
+            return False
+        command = "--rollback" if rollback else "--apply-update"
+        try:
+            updates.start_exe(source, command, installed_exe, os.getpid())
+        except OSError as error:
+            version_operation_lock.release()
+            logger.error(f"Falha ao trocar a versão: {error}")
+            py.alert(f"Não foi possível trocar a versão. {error}", title="StatusManager")
+            return False
+        page.window.destroy()
+        return True
+
+    def request_rollback(_):
+        try:
+            if not updates.can_rollback(installed_exe):
+                py.alert("Esta instalação ainda não tem uma versão anterior guardada.", title="StatusManager")
+                return
+        except (OSError, ValueError) as error:
+            logger.error(f"Não foi possível ler a versão guardada: {error}")
+            py.alert("Não foi possível ler a versão guardada.", title="StatusManager")
+            return
+        answer = py.confirm(
+            "Restaurar a versão anterior? As planilhas e os resultados serão preservados.",
+            title="Voltar à versão anterior",
+            buttons=["Restaurar", "Cancelar"],
+        )
+        if answer == "Restaurar":
+            close_for_version(updates.recovery_exe(installed_exe), rollback=True)
+
     # ---- Componentes base ----
     login_field = Login_and_pass.login()
     password_field = Login_and_pass.password()
@@ -1535,6 +1457,15 @@ def main(page: ft.Page):
 
     # ---- Botão de login com animação ----
     def login_function(e):
+        if not version_operation_lock.acquire(blocking=False):
+            return
+
+        def run_operation():
+            try:
+                process_login()
+            finally:
+                version_operation_lock.release()
+
         # Estado "processando": muda texto e destaca
         login_button.content.controls[0].name = ft.Icons.HOURGLASS_TOP
         login_button.content.controls[1].value = "Processando..."
@@ -1544,7 +1475,7 @@ def main(page: ft.Page):
         login_button.border = ft.border.all(2, ft.Colors.YELLOW_700)
         page.update()
 
-        threading.Thread(target=process_login, daemon=True).start()
+        threading.Thread(target=run_operation, daemon=True).start()
 
     def restaurar_botao():
         login_button.content.controls[0].name = ft.Icons.ARROW_FORWARD
@@ -1681,6 +1612,13 @@ def main(page: ft.Page):
             env_path_box,
             status_pasta_container,
             progress_counter_container,
+            ft.Container(
+                content=ft.TextButton(
+                    "Voltar versão", icon=ft.Icons.RESTORE, on_click=request_rollback,
+                    tooltip="Voltar à versão anterior",
+                ),
+                top=365, right=5, visible=packaged,
+            ),
             login_button_container,
             whatsapp_button,
         ],
@@ -1691,7 +1629,8 @@ def main(page: ft.Page):
         page.update()
 
     page.add(stack_main)
-    verificar_atualizacao_em_background(page, logger, info_text, progress_counter, progress_bar)
+    if packaged:
+        verificar_atualizacao_em_background(logger, close_for_version)
 
     # ---- Fade-in de entrada (em sequência) ----
     def _fade_in():
@@ -1704,5 +1643,4 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    if not executar_modo_atualizador():
-        ft.app(target=main, assets_dir="assets")
+    ft.app(target=main, assets_dir="assets")
