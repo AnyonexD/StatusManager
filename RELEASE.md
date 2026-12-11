@@ -1,4 +1,6 @@
-# StatusManager 2.2.0
+# StatusManager 2.2.1
+
+A v2.2.1 interrompe o lote de **Cadastrar Ativos** na primeira falha técnica do navegador. O log informa o item e a etapa. Na coluna **Situação**, um envio sem confirmação fica sinalizado para conferência no portal antes de ser reenviado.
 
 A versão intermediária mantém a interface e a automação da v2.1.9. O atualizador guarda o executável instalado antes da substituição. O botão **Voltar versão** restaura essa cópia. O executável **StatusManager-Teste-Recuperar.exe**, ao lado do aplicativo de teste, faz a mesma restauração se a janela principal não abrir.
 

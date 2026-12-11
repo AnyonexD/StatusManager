@@ -21,7 +21,7 @@ from datetime import datetime
 
 import statusmanager_update as updates
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 if __name__ == "__main__" and getattr(sys, "frozen", False):
     if updates.handle_cli(APP_VERSION):
@@ -37,6 +37,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait, Select
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import NoSuchElementException, SessionNotCreatedException, WebDriverException
+from urllib3.exceptions import HTTPError as BrowserConnectionError
 
 import chromedriver_autoinstaller
 from dotenv import load_dotenv
@@ -252,6 +253,29 @@ def is_chromedriver_version_error(error):
         "unable to obtain driver",
     )
     return any(term in text for term in version_error_terms)
+
+
+class PortalInterrompido(RuntimeError):
+    """O lote precisa parar porque já não há uma página de trabalho válida."""
+
+
+def verificar_pagina_portal(driver, etapa, *, apos_login=False):
+    try:
+        endereco = driver.current_url.lower()
+    except (WebDriverException, OSError, BrowserConnectionError) as erro:
+        raise PortalInterrompido(f"{etapa}: a conexão com o Chrome foi perdida.") from erro
+    if not endereco or endereco.startswith(("data:", "about:blank", "chrome-error:")):
+        raise PortalInterrompido(f"{etapa}: o Chrome ficou sem uma página do portal.")
+    if apos_login and ("/login.jsp" in endereco or endereco.startswith(MFA_URL.lower())):
+        raise PortalInterrompido(f"{etapa}: o portal voltou para a tela de autenticação.")
+
+
+def navegar_portal(driver, url, etapa, *, apos_login=False):
+    try:
+        driver.get(url)
+    except (WebDriverException, OSError, BrowserConnectionError) as erro:
+        raise PortalInterrompido(f"{etapa}: o Chrome não conseguiu carregar o portal.") from erro
+    verificar_pagina_portal(driver, etapa, apos_login=apos_login)
 
 
 def excel_value_to_text(value):
@@ -666,8 +690,19 @@ def processar_cadastro(chromedriver, wait, excel_path, update_progress, logger):
                             if_sheet_exists="replace") as writer:
             tabela.to_excel(writer, sheet_name="Cadastrar", index=False)
 
+    def ler_erro_cadastro(item):
+        verificar_pagina_portal(chromedriver, f"Confirmar cadastro do item {item}", apos_login=True)
+        try:
+            titulo = chromedriver.find_element(By.XPATH, '/html/body/table[2]/tbody/tr/td/div/h4/b').text
+        except NoSuchElementException:
+            return None
+        if titulo == "A operação solicitada não pôde ser concluída":
+            return wait.until(EC.presence_of_element_located(
+                (By.XPATH, '/html/body/table[2]/tbody/tr/td/div/div/div[1]/p'))).text
+        return None
+
     # Navega para a tela de cadastro de ativos
-    chromedriver.get(ATIVOS_URL)
+    navegar_portal(chromedriver, ATIVOS_URL, "Abrir cadastro", apos_login=True)
     time.sleep(0.5)
     wait.until(EC.presence_of_element_located(
         (By.XPATH, '/html/body/table[2]/tbody/tr[8]/td/input'))).click()
@@ -689,6 +724,8 @@ def processar_cadastro(chromedriver, wait, excel_path, update_progress, logger):
         nota_fiscal = excel_value_to_text(row.get("Nota Fiscal", ""))
 
         logger.info(f"Cadastro {i + 1}/{total}: {modelo} - {ativo}")
+        etapa = "selecionar modelo"
+        envio_iniciado = False
 
         try:
             # --- Seleção do modelo (com reaproveitamento de tela) ---
@@ -748,13 +785,13 @@ def processar_cadastro(chromedriver, wait, excel_path, update_progress, logger):
                     wait.until(EC.presence_of_element_located(
                         (By.XPATH, '/html/body/div[2]/form/div[1]/div[2]/button'))).click()
 
-            # --- Confirma modelo carregado ---
+            etapa = "carregar formulário do modelo"
             wait.until(EC.presence_of_element_located(
                 (By.XPATH, '/html/body/table[2]/tbody/tr/td/div/form/div/div/h6/font/b')))
             modelo_atual = chromedriver.find_element(
                 By.XPATH, '/html/body/table[2]/tbody/tr/td/div/form/div/div/h6/font/b').text
 
-            # --- CASO SIMCARD ---
+            etapa = "preencher formulário"
             if modelo == modelo_atual.upper() and modelo == "SIMCARD":
                 campo = wait.until(EC.presence_of_element_located((By.XPATH, '//*[@id="codigo"]')))
                 campo.clear(); campo.send_keys(ativo)
@@ -767,24 +804,11 @@ def processar_cadastro(chromedriver, wait, excel_path, update_progress, logger):
                     chromedriver.find_element(By.XPATH, '//*[@id="observacoes"]').clear()
                     chromedriver.find_element(By.XPATH, '//*[@id="observacoes"]').send_keys(observacao)
 
-                wait.until(EC.presence_of_element_located(
-                    (By.XPATH, '/html/body/table[2]/tbody/tr/td/div/form/div/div/div[2]/table/tbody/tr/td/button'))).click()
-
-                try:
-                    if chromedriver.find_element(
-                            By.XPATH, '/html/body/table[2]/tbody/tr/td/div/h4/b').text == "A operação solicitada não pôde ser concluída":
-                        errotxt = chromedriver.find_element(
-                            By.XPATH, '/html/body/table[2]/tbody/tr/td/div/div/div[1]/p').text
-                        tabela.loc[i, "Situacao"] = errotxt
-                        erro += 1
-                    else:
-                        tabela.loc[i, "Situacao"] = "Cadastrado"
-                        sucesso += 1
-                except Exception:
-                    tabela.loc[i, "Situacao"] = "Cadastrado"
-                    sucesso += 1
-
-                modelo_anterior = modelo
+                botao = wait.until(EC.presence_of_element_located(
+                    (By.XPATH, '/html/body/table[2]/tbody/tr/td/div/form/div/div/div[2]/table/tbody/tr/td/button')))
+                etapa = "enviar e confirmar cadastro"
+                envio_iniciado = True
+                botao.click()
 
             # --- CASO outros modelos ---
             elif modelo == modelo_atual.upper():
@@ -829,28 +853,33 @@ def processar_cadastro(chromedriver, wait, excel_path, update_progress, logger):
                     chromedriver.find_element(By.XPATH, '//*[@id="nota"]').clear()
                     chromedriver.find_element(By.XPATH, '//*[@id="nota"]').send_keys(nota_fiscal)
 
-                wait.until(EC.presence_of_element_located(
-                    (By.XPATH, '/html/body/table[2]/tbody/tr/td/div/form/div/div/div[2]/table/tbody/tr/td/button'))).click()
+                botao = wait.until(EC.presence_of_element_located(
+                    (By.XPATH, '/html/body/table[2]/tbody/tr/td/div/form/div/div/div[2]/table/tbody/tr/td/button')))
+                etapa = "enviar e confirmar cadastro"
+                envio_iniciado = True
+                botao.click()
                 time.sleep(1)
 
-                try:
-                    if chromedriver.find_element(
-                            By.XPATH, '/html/body/table[2]/tbody/tr/td/div/h4/b').text == "A operação solicitada não pôde ser concluída":
-                        errotxt = wait.until(EC.presence_of_element_located(
-                            (By.XPATH, '/html/body/table[2]/tbody/tr/td/div/div/div[1]/p'))).text
-                        tabela.loc[i, "Situacao"] = errotxt
-                        erro += 1
-                    else:
-                        tabela.loc[i, "Situacao"] = "Cadastrado"
-                        sucesso += 1
-                except Exception:
+            if envio_iniciado:
+                errotxt = ler_erro_cadastro(i + 1)
+                if errotxt is None:
                     tabela.loc[i, "Situacao"] = "Cadastrado"
                     sucesso += 1
-
+                else:
+                    tabela.loc[i, "Situacao"] = errotxt
+                    erro += 1
                 modelo_anterior = modelo
 
+        except (WebDriverException, OSError, BrowserConnectionError, PortalInterrompido) as e:
+            situacao = ("Envio sem confirmação. Confira no portal antes de reenviar."
+                        if envio_iniciado else "Interrompido antes do envio.")
+            tabela.loc[i, "Situacao"] = situacao
+            logger.error(f"Cadastro interrompido no item {i + 1}/{total}, ao {etapa}: {type(e).__name__}")
+            salvar()
+            raise PortalInterrompido(f"Cadastro interrompido no item {i + 1}/{total}, ao {etapa}. {situacao}") from e
+
         except Exception as e:
-            logger.error(f"Erro ao cadastrar item {i + 1}: {e}")
+            logger.error(f"Erro ao cadastrar item {i + 1}, ao {etapa}: {e}")
             tabela.loc[i, "Situacao"] = f"Erro: {e}"
             erro += 1
 
@@ -1040,26 +1069,9 @@ def main(page: ft.Page):
 
         save_credentials(username, password, remember_checkbox.value, logger)
 
+        chromedriver = None
+        execution_error = None
         try:
-            logger.info("Iniciando processo de automação com Chrome")
-            try:
-                chromedriver_autoinstaller.install()
-                options = webdriver.ChromeOptions()
-                options.add_experimental_option("detach", True)
-                options.add_argument("--start-maximized")
-                options.add_argument("--allow-running-insecure-content")
-                options.add_argument("--allow-insecure-localhost")
-                chromedriver = webdriver.Chrome(options=options)
-            except (SessionNotCreatedException, WebDriverException) as e:
-                logger.error(f"Erro ao iniciar Chrome/ChromeDriver: {e}")
-                if is_chromedriver_version_error(e):
-                    py.alert(CHROME_UPDATE_MESSAGE, title="Atualize o Google Chrome")
-                else:
-                    py.alert(f"Erro ao iniciar o Google Chrome:\n\n{e}", title="Erro no Chrome")
-                return
-
-            wait = WebDriverWait(chromedriver, 30)
-
             login_decoded = username
             senha_decoded = password
 
@@ -1082,15 +1094,33 @@ def main(page: ft.Page):
             except Exception as e:
                 logger.error(f"Erro ao ler arquivo Excel: {e}")
                 py.alert(f"Erro ao ler o arquivo Excel: {e}")
-                chromedriver.quit()
                 return
 
             total_rows = len(tabela)
             current_row = 0
             update_progress(current_row, total_rows)
 
+            logger.info("Planilha carregada. Iniciando Chrome/ChromeDriver.")
+            try:
+                chromedriver_autoinstaller.install()
+                options = webdriver.ChromeOptions()
+                options.add_argument("--start-maximized")
+                options.add_argument("--allow-running-insecure-content")
+                options.add_argument("--allow-insecure-localhost")
+                chromedriver = webdriver.Chrome(options=options)
+                chromedriver.set_page_load_timeout(45)
+            except (SessionNotCreatedException, WebDriverException) as e:
+                logger.error(f"Erro ao iniciar Chrome/ChromeDriver: {e}")
+                if is_chromedriver_version_error(e):
+                    execution_error = CHROME_UPDATE_MESSAGE
+                else:
+                    execution_error = "Não foi possível iniciar o Chrome. Consulte o log da execução."
+                return
+
             # ---- LOGIN ----
-            chromedriver.get(LOGIN_URL)
+            wait = WebDriverWait(chromedriver, 30)
+            logger.info("Chrome iniciado. Abrindo a página de login do portal.")
+            navegar_portal(chromedriver, LOGIN_URL, "Abrir login")
             logger.info("Acessando o SSO")
             wait.until(EC.element_to_be_clickable(
                 (By.CSS_SELECTOR, 'input[type="text"][name="username"]'))).send_keys(login_decoded)
@@ -1100,17 +1130,11 @@ def main(page: ft.Page):
                 (By.CSS_SELECTOR, 'button[type="submit"]'))).click()
 
             logger.info("Aguardando o input do usuário...")
-            if not chromedriver.current_url.startswith(MENU_URL):
-                wait.until(EC.url_matches(MFA_URL))
-
             try:
-                wait = WebDriverWait(chromedriver, 120)
-                wait.until(EC.url_matches(MENU_URL))
+                WebDriverWait(chromedriver, 120).until(EC.url_matches(MENU_URL))
                 wait = WebDriverWait(chromedriver, 30)
-            except Exception as e:
-                logger.info(f"Houve um erro durante o login: {e}")
-                chromedriver.quit()
-                return
+            except (WebDriverException, OSError, BrowserConnectionError) as e:
+                raise PortalInterrompido("O portal não confirmou o login. Verifique o MFA e a conexão.") from e
 
             logger.info("Login realizado, aguardando carregamento da página")
 
@@ -1120,14 +1144,10 @@ def main(page: ft.Page):
                 progress_bar.color = ft.Colors.GREEN
                 page.update()
                 py.alert("Após confirmar, você será redirecionado para o arquivo!")
-                try:
-                    chromedriver.close()
-                except Exception:
-                    pass
                 os.startfile(excel_path)
                 return
 
-            chromedriver.get(ATIVOS_URL)
+            navegar_portal(chromedriver, ATIVOS_URL, "Abrir consulta de ativos", apos_login=True)
             wait.until(EC.presence_of_element_located(
                 (By.XPATH, "/html/body/table[2]/tbody/tr[6]/td/table/tbody/tr/td/font/input[2]"))).click()
             wait.until(EC.presence_of_element_located(
@@ -1192,7 +1212,7 @@ def main(page: ft.Page):
                             update_progress(current_row, total_rows)
                             continue
                     except Exception:
-                        pass
+                        verificar_pagina_portal(chromedriver, f"Consulta do item {i + 1}", apos_login=True)
 
                     try:
                         wait.until(EC.presence_of_element_located(
@@ -1283,11 +1303,13 @@ def main(page: ft.Page):
 
                             # 3. Volta para a tela de pesquisa para o próximo item
                             try:
-                                chromedriver.get(ATIVOS_URL)
+                                navegar_portal(chromedriver, ATIVOS_URL, f"Voltar da consulta do item {i + 1}", apos_login=True)
                                 wait.until(EC.presence_of_element_located(
                                     (By.XPATH, "/html/body/table[2]/tbody/tr[6]/td/table/tbody/tr/td/font/input[2]"))).click()
                                 wait.until(EC.presence_of_element_located(
                                     (By.XPATH, "/html/body/table[2]/tbody/tr[8]/td/input"))).click()
+                            except PortalInterrompido:
+                                raise
                             except Exception:
                                 _voltar_para_pesquisa(wait)
 
@@ -1378,7 +1400,10 @@ def main(page: ft.Page):
                         current_row += 1
                         update_progress(current_row, total_rows)
 
+                    except PortalInterrompido:
+                        raise
                     except Exception:
+                        verificar_pagina_portal(chromedriver, f"Operação no item {i + 1}", apos_login=True)
                         wait.until(EC.element_to_be_clickable(
                             (By.XPATH, '/html/body/table[2]/tbody/tr[8]/td/a[1]/img')))
                         chromedriver.find_element(
@@ -1387,14 +1412,17 @@ def main(page: ft.Page):
                         update_progress(current_row, total_rows)
                         continue
 
+                except PortalInterrompido:
+                    raise
                 except Exception:
+                    verificar_pagina_portal(chromedriver, f"Operação no item {i + 1}", apos_login=True)
                     try:
                         wait.until(EC.element_to_be_clickable(
                             (By.XPATH, '/html/body/table[2]/tbody/tr[8]/td/a[1]/img')))
                         chromedriver.find_element(
                             By.XPATH, "/html/body/table[2]/tbody/tr[8]/td/a[1]/img").click()
                     except Exception:
-                        pass
+                        verificar_pagina_portal(chromedriver, f"Retorno após o item {i + 1}", apos_login=True)
                     current_row += 1
                     update_progress(current_row, total_rows)
                     continue
@@ -1404,20 +1432,29 @@ def main(page: ft.Page):
             progress_bar.color = ft.Colors.GREEN
             page.update()
             py.alert("Após confirmar, você será redirecionado para o arquivo!")
-            chromedriver.close()
             os.startfile(open_xlsx)
 
+        except PortalInterrompido as e:
+            logger.error(f"Execução interrompida. Último contador exibido: {progress_counter.value}. {e}")
+            execution_error = (
+                f"{e}\n\nProgresso exibido: {progress_counter.value}. "
+                "Confira a planilha para identificar o que foi gravado antes de repetir a operação."
+            )
         except Exception as e:
-            py.alert(f"Erro ao executar o script: {e}")
-            try:
-                chromedriver.quit()
-            except Exception:
-                pass
+            logger.error(f"Erro na execução. Último contador exibido: {progress_counter.value}. {e}")
+            execution_error = f"Erro ao executar o script: {e}"
         finally:
+            if chromedriver is not None:
+                try:
+                    chromedriver.quit()
+                except (WebDriverException, OSError, BrowserConnectionError) as e:
+                    logger.warning(f"Não foi possível encerrar o Chrome: {type(e).__name__}")
             # Restaura o botão e a cor da barra
             restaurar_botao()
             progress_bar.color = ft.Colors.YELLOW_700
             page.update()
+            if execution_error:
+                py.alert(execution_error, title="StatusManager · Execução interrompida")
 
     # ========================================================
     # COMPONENTES VISUAIS (layout original)
