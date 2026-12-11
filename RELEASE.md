@@ -1,8 +1,14 @@
-# StatusManager intermediário
+# StatusManager 2.2.0
 
 A versão intermediária mantém a interface e a automação da v2.1.9. O atualizador guarda o executável instalado antes da substituição. O botão **Voltar versão** restaura essa cópia. O executável **StatusManager-Teste-Recuperar.exe**, ao lado do aplicativo de teste, faz a mesma restauração se a janela principal não abrir.
 
 O atualizador continua consultando `AnyonexD/StatusManager/releases/latest`. A versão revertida fica registrada na instalação. A versão intermediária lê esse registro e continua oferecendo versões posteriores. Uma pré-release não é oferecida automaticamente.
+
+## Atualização e verificador
+
+O atualizador baixa o `StatusManager.exe` da release estável. Para atualizar o verificador, baixe também `StatusManager-Verificador-Atualizado.zip` e extraia os dois arquivos na pasta `Robos`, ao lado da pasta `Code`. Depois, abra **Verificar instalação.cmd**.
+
+O verificador mostra a prontidão para uso e os avisos de compartilhamento em seções separadas. Arquivos `.env` e logs são esperados em instalações em uso e não impedem a execução local. Para conferir uma pasta destinada à distribuição, execute `& '.\Verificar instalação.cmd' -ParaCompartilhar` no PowerShell. O código de saída é 1 para falha de instalação e 2 para falha de compartilhamento quando a instalação está em ordem.
 
 ## Teste conjunto com o Hub
 
@@ -31,8 +37,6 @@ Start-Process -FilePath $hub -ArgumentList "--install-pilot `"$alvo`""
 Start-Process -FilePath (Join-Path $env:ROBOS_HOME 'StatusManager-Teste-Recuperar.exe')
 ```
 
-## Publicação estável
-
-Quando o piloto estiver aprovado, altere `APP_VERSION` para `2.2.0`, compile com `scripts/build_statusmanager.ps1`, repita a validação com esse binário e publique a tag `v2.2.0` com o asset `StatusManager.exe`.
+## Promoção do Hub
 
 Antes de promover o Hub, confirme a adoção da intermediária nas instalações que participarão da atualização. A v2.1.9 pode saltar diretamente para o Hub se ele já estiver marcado como a última versão estável. Se uma dessas instalações voltar à v2.1.9, ela pode receber novamente a oferta da versão revertida, pois a v2.1.9 não lê o registro de recuperação.

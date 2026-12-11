@@ -21,7 +21,7 @@ from datetime import datetime
 
 import statusmanager_update as updates
 
-APP_VERSION = "2.2.0-rc.1"
+APP_VERSION = "2.2.0"
 
 if __name__ == "__main__" and getattr(sys, "frozen", False):
     if updates.handle_cli(APP_VERSION):
